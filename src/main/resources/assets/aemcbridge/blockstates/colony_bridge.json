@@ -1,0 +1,5 @@
+{
+  "variants": {
+    "": { "model": "aemcbridge:block/colony_bridge" }
+  }
+}

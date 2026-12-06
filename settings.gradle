@@ -1,0 +1,42 @@
+pluginManagement {
+    repositories {
+        mavenLocal()
+        mavenCentral()
+        gradlePluginPortal()
+        maven { url = 'https://maven.neoforged.net/releases' }
+    }
+    plugins {
+        id 'net.neoforged.moddev' version '2.0.141'
+        id 'net.neoforged.moddev.repositories' version '2.0.141'
+    }
+}
+
+plugins {
+    id 'net.neoforged.moddev.repositories'
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '1.0.0'
+}
+
+dependencyResolutionManagement {
+    repositories {
+        mavenCentral()
+        // Round 19 -- consume the LOCAL, custom Applied-Energistics-2 fork published from
+        //   /root/home/forks/ae-stack/core/Applied-Energistics-2  (branch main)
+        // via  ./gradlew publishToMavenLocal  ->  org.appliedenergistics:appliedenergistics2:26.1.11-SNAPSHOT
+        //
+        // exclusiveContent fences mavenLocal so that it can ONLY ever answer for this exact
+        // module. It can never silently shadow any other dependency of this project, and this
+        // project can never silently fall back to the published upstream AE2 binary
+        // (26.1.10-beta) if the local publish is missing -- the build fails loudly instead.
+        // This is the wiring pattern proven in Round 18 for ExpandedAE.
+        exclusiveContent {
+            forRepository { mavenLocal() }
+            filter { includeModule('org.appliedenergistics', 'appliedenergistics2') }
+        }
+        maven {
+            name = 'Modmaven'
+            url = uri('https://modmaven.dev/')
+        }
+    }
+}
+
+rootProject.name = 'aemcbridge'

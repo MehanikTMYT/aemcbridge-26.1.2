@@ -1,0 +1,211 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev'
+}
+
+group = mod_group_id
+version = mod_version
+
+base {
+    archivesName = mod_id
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(25)
+
+// -----------------------------------------------------------------------------------------------
+// Round 19 -- MineColonies dependency boundary (brief section B3).
+//
+// We do NOT build against upstream MineColonies 1.21.1. We build against the exact jar produced by
+// OUR 26.1.2 port tree. MineColonies' own build scripts were NOT modified to publish it: the jar
+// that already exists in that tree's build/libs is consumed directly through a controlled
+// files(...) dependency, exactly as the brief permits for this round.
+//
+//   source checkout : /root/home/forks/MineColonies   branch port/26.1
+//   built jar       : build/libs/minecolonies-0.0.11-26.1.2.jar
+//
+// Its hard runtime dependencies (structurize, blockui, domum_ornamentum) come from the fleet's
+// own 26.1.2 builds in /root/home/exports.
+// -----------------------------------------------------------------------------------------------
+ext {
+    minecoloniesJar = file('/root/home/forks/MineColonies/build/libs/minecolonies-0.0.11-26.1.2.jar')
+    fleetExports = file('/root/home/exports')
+}
+
+neoForge {
+    version = project.neo_version
+
+    mods {
+        "${mod_id}" {
+            sourceSet(sourceSets.main)
+        }
+    }
+
+    runs {
+        client {
+            client()
+        }
+        server {
+            server()
+            programArgument '--nogui'
+        }
+        // Round 20 -- the physical in-world proof. 26.1.2's GameTest framework is data driven, so
+        // the cases are registered into Registries.TEST_INSTANCE at startup by
+        // BridgePhysicalGameTest and pointed at the empty plot shipped in this mod's data pack.
+        gametest {
+            type = 'gameTestServer'
+            gameDirectory = project.file('build/gametest')
+        }
+        configureEach {
+            systemProperty 'forge.logging.markers', 'REGISTRIES'
+            logLevel = org.slf4j.event.Level.INFO
+        }
+    }
+
+    // Boots the real Minecraft registries inside plain JUnit, so the identity tests can build
+    // genuine ItemStacks with genuine DataComponents rather than asserting against stand-ins.
+    unitTest {
+        enable()
+        testedMod = mods."${mod_id}"
+    }
+}
+
+dependencies {
+    // --- our custom AE2 fork (mavenLocal, exclusiveContent-fenced) --------------------------
+    implementation "org.appliedenergistics:appliedenergistics2:${ae2_version}"
+
+    // --- our MineColonies 26.1.2 port ------------------------------------------------------
+    compileOnly files(minecoloniesJar)
+    runtimeOnly files(minecoloniesJar)
+
+    // Round 21: Structurize moves onto the COMPILE path as well, and only for that reason:
+    // ModBlocks.blockHutWareHouse is typed AbstractBlockHut, which implements Structurize's
+    // IAnchorBlock, so javac cannot resolve blockHutWareHouse.defaultBlockState() without it. The
+    // bridge imports nothing from com.ldtteam.structurize and calls nothing in it; this is a type
+    // closure requirement, not a new dependency on Structurize behaviour.
+    compileOnly files("${fleetExports}/structurize-0.0.1-26.1.2.jar")
+
+    // MineColonies hard dependencies, needed only so the dev runtime can actually boot.
+    runtimeOnly files("${fleetExports}/structurize-0.0.1-26.1.2.jar")
+    runtimeOnly files("${fleetExports}/blockui-0.0.1-26.1.2.jar")
+    runtimeOnly files("${fleetExports}/domum-ornamentum-1.0.0-local-main.jar")
+    runtimeOnly files("${fleetExports}/multipiston-0.0.1-26.1.2.jar")
+
+    // --- tests ------------------------------------------------------------------------------
+    testImplementation platform('org.junit:junit-bom:5.10.2')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    // Used ONLY to stand in for heavyweight Minecraft entity classes (Player) that cannot be
+    // proxied. Never used to fake a permission decision -- the security matrix drives the real
+    // SecurityService, the real SecurityDomainRegistry and the real SecurityAwareMEStorage.
+    testImplementation 'org.mockito:mockito-core:5.21.0'
+    testImplementation files(minecoloniesJar)
+}
+
+tasks.withType(ProcessResources).configureEach {
+    var replaceProperties = [
+            minecraft_version         : minecraft_version,
+            minecraft_version_range   : minecraft_version_range,
+            neo_version               : neo_version,
+            neo_version_range         : neo_version_range,
+            loader_version_range      : loader_version_range,
+            mod_id                    : mod_id,
+            mod_name                  : mod_name,
+            mod_license               : mod_license,
+            mod_version               : mod_version,
+            mod_authors               : mod_authors,
+            mod_description           : mod_description,
+            ae2_version_range         : ae2_version_range,
+            minecolonies_version_range: minecolonies_version_range,
+    ]
+    inputs.properties replaceProperties
+    filesMatching(['META-INF/neoforge.mods.toml']) {
+        expand replaceProperties
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+tasks.named('test', Test) {
+    useJUnitPlatform()
+    // The unit-test harness runs with its working directory under build/, so the static source
+    // audit is told where the project actually lives rather than guessing from the CWD.
+    systemProperty 'aemcbridge.projectDir', project.projectDir.absolutePath
+    // The security integration matrix lives in package appeng.me.security so that it can drive the
+    // REAL SecurityService through its package-private test seam instead of substituting a mock
+    // permission checker (brief section G7).
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+        exceptionFormat 'full'
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// Phase F -- static source audit. Fails the build if the production bridge source ever acquires a
+// Quantum / P2P special case. The bridge must treat AE2 topology as fully transparent: it may only
+// speak to IStorageService / MEStorage and must never branch on how an item became reachable.
+// -----------------------------------------------------------------------------------------------
+def forbiddenTopologySymbols = [
+        'QuantumRoutingService', 'QuantumTopologyRegistry', 'QuantumLaneId', 'QuantumCredentialId',
+        'CapacityTier', 'QuantumBridge', 'appeng.me.quantum', 'appeng.parts.p2p', 'P2PTunnel',
+]
+
+tasks.register('auditTopologyNeutrality') {
+    group = 'verification'
+    description = 'Fails if the production bridge source references Quantum/P2P/CapacityTier concepts.'
+    def srcDir = file('src/main/java')
+    inputs.dir srcDir
+    outputs.upToDateWhen { false }
+    doLast {
+        def violations = []
+        srcDir.eachFileRecurse { f ->
+            if (!f.name.endsWith('.java')) return
+            def lines = f.readLines()
+            lines.eachWithIndex { line, i ->
+                forbiddenTopologySymbols.each { sym ->
+                    if (line.contains(sym)) {
+                        violations << "${f.path}:${i + 1}: ${sym} -> ${line.trim()}"
+                    }
+                }
+            }
+        }
+        if (!violations.isEmpty()) {
+            throw new GradleException("Topology-neutrality audit FAILED:\n" + violations.join('\n'))
+        }
+        println "Topology-neutrality audit PASSED: 0 Quantum/P2P/CapacityTier references in src/main/java"
+    }
+}
+
+tasks.named('check') { dependsOn 'auditTopologyNeutrality' }
+
+// -----------------------------------------------------------------------------------------------
+// Round 21 -- GameTest fixture: make ONE MineColonies structure pack discoverable to the test server.
+//
+// Why this is needed, and why it is fixture setup rather than a workaround:
+// Structurize's ServerStructurePackLoader.onServerStarting resolves mod packs as
+// "<contentRoot>/blueprints/<modid>" and skips anything that is not a directory. Our MineColonies
+// dependency is a plain jar on the classpath, so that path is a FILE and every mod pack is skipped;
+// the log then reads "Failed loading packs from main folder path: ." and StructurePacks is empty.
+// With no pack registered, IRegisteredStructureManager.addNewBuilding NPEs inside
+// AbstractSchematicProvider on StructurePacks.getStructurePack(...).getName().
+//
+// That is an artefact of how a DEV RUN consumes MineColonies, not a property of the code under test:
+// in a real installation the pack is discovered from the mods folder. So the fixture reproduces the
+// real installation by extracting the stock "Colonial" pack -- MineColonies' own Constants.DEFAULT_STYLE
+// -- into the gametest run directory's blueprints folder, exactly where the loader's second pass
+// looks. Nothing is fabricated: it is MineColonies' own shipped pack, byte for byte, out of its own
+// jar. MineColonies is not modified and neither is Structurize.
+// -----------------------------------------------------------------------------------------------
+tasks.register('extractColonyFixturePack', Copy) {
+    group = 'verification'
+    description = 'Extracts the stock Colonial structure pack so the GameTest server can register a building.'
+    from(zipTree(minecoloniesJar)) {
+        include 'blueprints/minecolonies/colonial/**'
+        eachFile { it.path = it.path.replaceFirst('^blueprints/minecolonies/', '') }
+        includeEmptyDirs = false
+    }
+    into project.file('build/gametest/blueprints')
+}
+
+tasks.matching { it.name == 'runGametest' }.configureEach { dependsOn 'extractColonyFixturePack' }
