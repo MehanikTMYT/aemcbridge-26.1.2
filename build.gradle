@@ -27,8 +27,10 @@ java.toolchain.languageVersion = JavaLanguageVersion.of(25)
 // own 26.1.2 builds in /root/home/exports.
 // -----------------------------------------------------------------------------------------------
 ext {
-    minecoloniesJar = file('/root/home/forks/MineColonies/build/libs/minecolonies-0.0.11-26.1.2.jar')
-    fleetExports = file('/root/home/exports')
+    // Stage 3.1.2 re-target: the frozen CW-3.1.1 candidate stack (see manifests/provenance.json)
+    minecoloniesJar = file('/root/home/forks/.agent-sandbox/cw-reqa-20261203/artifacts/minecolonies-1.1.1397-26.1.2-final.jar')
+    ae2Jar = file('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/appliedenergistics2-26.1.12-alpha.39+qa-curios-live-20261127.jar')
+    fleetExports = file('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods')
 }
 
 neoForge {
@@ -71,7 +73,7 @@ neoForge {
 
 dependencies {
     // --- our custom AE2 fork (mavenLocal, exclusiveContent-fenced) --------------------------
-    implementation "org.appliedenergistics:appliedenergistics2:${ae2_version}"
+    implementation files(ae2Jar)
 
     // --- our MineColonies 26.1.2 port ------------------------------------------------------
     compileOnly files(minecoloniesJar)
@@ -82,13 +84,13 @@ dependencies {
     // IAnchorBlock, so javac cannot resolve blockHutWareHouse.defaultBlockState() without it. The
     // bridge imports nothing from com.ldtteam.structurize and calls nothing in it; this is a type
     // closure requirement, not a new dependency on Structurize behaviour.
-    compileOnly files("${fleetExports}/structurize-0.0.1-26.1.2.jar")
+    compileOnly files("/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/structurize-0.0.1-26.1.2.jar")
 
     // MineColonies hard dependencies, needed only so the dev runtime can actually boot.
-    runtimeOnly files("${fleetExports}/structurize-0.0.1-26.1.2.jar")
-    runtimeOnly files("${fleetExports}/blockui-0.0.1-26.1.2.jar")
-    runtimeOnly files("${fleetExports}/domum-ornamentum-1.0.0-local-main.jar")
-    runtimeOnly files("${fleetExports}/multipiston-0.0.1-26.1.2.jar")
+    runtimeOnly files("/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/structurize-0.0.1-26.1.2.jar")
+    runtimeOnly files("/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/blockui-0.0.1-26.1.2.jar")
+    runtimeOnly files("/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/domum-ornamentum-1.0.0-local-main.jar")
+    runtimeOnly files("/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/multipiston-0.0.1-26.1.2.jar")
 
     // --- tests ------------------------------------------------------------------------------
     testImplementation platform('org.junit:junit-bom:5.10.2')
@@ -99,6 +101,13 @@ dependencies {
     // SecurityService, the real SecurityDomainRegistry and the real SecurityAwareMEStorage.
     testImplementation 'org.mockito:mockito-core:5.21.0'
     testImplementation files(minecoloniesJar)
+    // AE2 is a mod jar: its runtime deps must be present in the test harness too
+    testRuntimeOnly files('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/guideme-26.1.14-beta.jar')
+    testRuntimeOnly files('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/structurize-0.0.1-26.1.2.jar')
+    testRuntimeOnly files('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/blockui-0.0.1-26.1.2.jar')
+    testRuntimeOnly files('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/domum-ornamentum-1.0.0-local-main.jar')
+    testRuntimeOnly files('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/multipiston-0.0.1-26.1.2.jar')
+    testRuntimeOnly files('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/curios-neoforge-15.0.0+26.1.2.jar')
 }
 
 tasks.withType(ProcessResources).configureEach {

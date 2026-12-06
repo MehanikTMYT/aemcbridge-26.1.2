@@ -19,19 +19,8 @@ plugins {
 dependencyResolutionManagement {
     repositories {
         mavenCentral()
-        // Round 19 -- consume the LOCAL, custom Applied-Energistics-2 fork published from
-        //   /root/home/forks/ae-stack/core/Applied-Energistics-2  (branch main)
-        // via  ./gradlew publishToMavenLocal  ->  org.appliedenergistics:appliedenergistics2:26.1.11-SNAPSHOT
-        //
-        // exclusiveContent fences mavenLocal so that it can ONLY ever answer for this exact
-        // module. It can never silently shadow any other dependency of this project, and this
-        // project can never silently fall back to the published upstream AE2 binary
-        // (26.1.10-beta) if the local publish is missing -- the build fails loudly instead.
-        // This is the wiring pattern proven in Round 18 for ExpandedAE.
-        exclusiveContent {
-            forRepository { mavenLocal() }
-            filter { includeModule('org.appliedenergistics', 'appliedenergistics2') }
-        }
+        // Stage 3.1.2 -- AE2 is pinned to the frozen CW-3.1.1 candidate jar via files()
+        // in build.gradle (baf5b41e = 26.1.12-alpha.39+qa-curios-live-20261127); no mavenLocal.
         maven {
             name = 'Modmaven'
             url = uri('https://modmaven.dev/')
