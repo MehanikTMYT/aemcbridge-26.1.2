@@ -178,13 +178,7 @@ public class BridgeBlock extends BaseEntityBlock {
         return (BlockEntityTicker<T>) (BlockEntityTicker<BridgeBlockEntity>) (lvl, pos, st, be) -> be.serverTick();
     }
 
-    /**
-     * Hands the escrowed remainder to the operator.
-     * <p>
-     * Manual and authorized, never automatic. Round 19 does not build an auto-reinject path, because
-     * re-injecting would require {@code INJECT} on the network -- a permission this device otherwise
-     * has no reason to hold.
-     */
+    /** Hands the held remainder to an authorized operator. */
     private InteractionResult releaseEscrow(ServerPlayer player, BridgeBlockEntity device) {
         ItemStack held = device.getEscrow().copy();
         BridgeBinding binding = device.getBinding();
@@ -227,8 +221,7 @@ public class BridgeBlock extends BaseEntityBlock {
             case AWAITING_RECONCILIATION -> "Delivered; waiting for the colony to close the request.";
             case RECONCILED -> "The request is closed and this device's bookkeeping is clear.";
             case COLONY_UNAVAILABLE -> "The bound colony cannot be consulted right now; holding.";
-            case ESCROW_ORPHANED -> "That request went away while items were held. The items are "
-                    + "still here -- right-click to collect them.";
+            case ESCROW_ORPHANED -> "The remaining items are held in escrow. Right-click to collect them.";
 
             // ------------------------------------------------------- Round 23 autocrafting
             case CRAFTABLE_BUT_MISSING_CRAFT_PERMISSION -> "CRAFT denied: this device has no CRAFT "

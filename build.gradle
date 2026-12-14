@@ -12,25 +12,11 @@ base {
 
 java.toolchain.languageVersion = JavaLanguageVersion.of(25)
 
-// -----------------------------------------------------------------------------------------------
-// Round 19 -- MineColonies dependency boundary (brief section B3).
-//
-// We do NOT build against upstream MineColonies 1.21.1. We build against the exact jar produced by
-// OUR 26.1.2 port tree. MineColonies' own build scripts were NOT modified to publish it: the jar
-// that already exists in that tree's build/libs is consumed directly through a controlled
-// files(...) dependency, exactly as the brief permits for this round.
-//
-//   source checkout : /root/home/forks/MineColonies   branch port/26.1
-//   built jar       : build/libs/minecolonies-0.0.11-26.1.2.jar
-//
-// Its hard runtime dependencies (structurize, blockui, domum_ornamentum) come from the fleet's
-// own 26.1.2 builds in /root/home/exports.
-// -----------------------------------------------------------------------------------------------
 ext {
-    // Stage 3.1.2 re-target: the frozen CW-3.1.1 candidate stack (see manifests/provenance.json)
-    minecoloniesJar = file('/root/home/forks/.agent-sandbox/cw-reqa-20261203/artifacts/minecolonies-1.1.1397-26.1.2-final.jar')
-    ae2Jar = file('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/appliedenergistics2-26.1.12-alpha.39+qa-curios-live-20261127.jar')
-    fleetExports = file('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods')
+    // Compile and test against the same frozen dependencies as the packaged Wave 4.2 QA server.
+    frozenMods = file('../../wave42-pending-cancel-20261212/runtime/mods')
+    minecoloniesJar = file("$frozenMods/minecolonies-1.1.1397-26.1.2.jar")
+    ae2Jar = file("$frozenMods/appliedenergistics2-26.1.12-alpha.39+qa-curios-live-20261127.jar")
 }
 
 neoForge {
@@ -72,25 +58,19 @@ neoForge {
 }
 
 dependencies {
-    // --- our custom AE2 fork (mavenLocal, exclusiveContent-fenced) --------------------------
+    // --- AE2 and MineColonies ports ---------------------------------------------------------
     implementation files(ae2Jar)
-
-    // --- our MineColonies 26.1.2 port ------------------------------------------------------
     compileOnly files(minecoloniesJar)
     runtimeOnly files(minecoloniesJar)
 
-    // Round 21: Structurize moves onto the COMPILE path as well, and only for that reason:
-    // ModBlocks.blockHutWareHouse is typed AbstractBlockHut, which implements Structurize's
-    // IAnchorBlock, so javac cannot resolve blockHutWareHouse.defaultBlockState() without it. The
-    // bridge imports nothing from com.ldtteam.structurize and calls nothing in it; this is a type
-    // closure requirement, not a new dependency on Structurize behaviour.
-    compileOnly files("/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/structurize-0.0.1-26.1.2.jar")
-
-    // MineColonies hard dependencies, needed only so the dev runtime can actually boot.
-    runtimeOnly files("/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/structurize-0.0.1-26.1.2.jar")
-    runtimeOnly files("/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/blockui-0.0.1-26.1.2.jar")
-    runtimeOnly files("/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/domum-ornamentum-1.0.0-local-main.jar")
-    runtimeOnly files("/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/multipiston-0.0.1-26.1.2.jar")
+    // AbstractBlockHut implements Structurize's IAnchorBlock, so javac needs it as well.
+    compileOnly files("$frozenMods/structurize-0.0.1-26.1.2.jar")
+    runtimeOnly files(
+            "$frozenMods/guideme-26.1.17-beta.jar",
+            "$frozenMods/structurize-0.0.1-26.1.2.jar",
+            "$frozenMods/blockui-0.0.1-26.1.2.jar",
+            "$frozenMods/domum-ornamentum-1.0.0-local-main.jar",
+            "$frozenMods/multipiston-0.0.1-26.1.2.jar")
 
     // --- tests ------------------------------------------------------------------------------
     testImplementation platform('org.junit:junit-bom:5.10.2')
@@ -101,13 +81,7 @@ dependencies {
     // SecurityService, the real SecurityDomainRegistry and the real SecurityAwareMEStorage.
     testImplementation 'org.mockito:mockito-core:5.21.0'
     testImplementation files(minecoloniesJar)
-    // AE2 is a mod jar: its runtime deps must be present in the test harness too
-    testRuntimeOnly files('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/guideme-26.1.14-beta.jar')
-    testRuntimeOnly files('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/structurize-0.0.1-26.1.2.jar')
-    testRuntimeOnly files('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/blockui-0.0.1-26.1.2.jar')
-    testRuntimeOnly files('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/domum-ornamentum-1.0.0-local-main.jar')
-    testRuntimeOnly files('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/multipiston-0.0.1-26.1.2.jar')
-    testRuntimeOnly files('/root/home/forks/.agent-sandbox/gate3-entity-restart-20261203/investigation/tools/gate3/g3fix-fcb/runtime/mods/curios-neoforge-15.0.0+26.1.2.jar')
+    testRuntimeOnly files("$frozenMods/curios-neoforge-15.0.0+26.1.2.jar")
 }
 
 tasks.withType(ProcessResources).configureEach {

@@ -17,12 +17,16 @@ import appeng.api.networking.security.IDeviceIdentity;
 import appeng.api.networking.security.PrincipalId;
 import appeng.api.networking.security.SecurityDomainState;
 import appeng.api.networking.security.SecurityPermissions;
+import appeng.api.networking.storage.IStorageService;
 import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.KeyCounter;
 import appeng.api.storage.MEStorage;
 
+import com.minecolonies.api.colony.requestsystem.request.RequestState;
+
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.entity.player.Player;
 
@@ -166,14 +170,43 @@ class BridgeSecurityMatrixTest {
     }
 
     @Test
-    @DisplayName("the device asks for EXTRACT and nothing else -- INJECT is separately denied")
-    void extractGrantDoesNotImplyInject() {
+    @DisplayName("A secured return needs INJECT for this device; EXTRACT still permits supply")
+    void returnUsesTheDevicesInjectGrant() {
         makeSecuredNetwork();
-        domain.grant(PrincipalId.ofDevice(bridgeDevice.deviceId), EnumSet.of(SecurityPermissions.EXTRACT));
-        assertTrue(security.hasPermission(deviceSource(bridgeDevice), SecurityPermissions.EXTRACT));
-        assertFalse(security.hasPermission(deviceSource(bridgeDevice), SecurityPermissions.INJECT),
-                "a bridge granted EXTRACT must NOT be able to inject -- this is why escrow exists");
-        assertEquals(0, secured.insert(COBBLE, 64, Actionable.MODULATE, deviceSource(bridgeDevice)));
+        var principal = PrincipalId.ofDevice(bridgeDevice.deviceId);
+        domain.grant(principal, EnumSet.of(SecurityPermissions.EXTRACT));
+        domain.grant(PrincipalId.ofDevice(otherDevice.deviceId), EnumSet.of(SecurityPermissions.INJECT));
+        assertTrue(security.hasPermission(IActionSource.ofPlayer(fakePlayer(ownerId)), SecurityPermissions.INJECT));
+
+        var storageService = org.mockito.Mockito.mock(IStorageService.class);
+        org.mockito.Mockito.when(storageService.getInventory()).thenReturn(secured);
+        var grid = org.mockito.Mockito.mock(IGrid.class);
+        org.mockito.Mockito.when(grid.getStorageService()).thenReturn(storageService);
+        var storage = new GridStoragePort(grid, deviceSource(bridgeDevice));
+
+        var journal = new BridgeJournal();
+        var colony = new FakeColonyView(21);
+        var cursor = new RequestDiscoveryService.Cursor();
+        var warehouse = new FakePorts.Warehouse(64);
+        warehouse.realInsertOverride = 0L;
+        var token = colony.addExactRequest(new ItemStack(Items.COBBLESTONE), 8);
+
+        BridgeLifecycleService.step(journal, colony, storage, warehouse, cursor);
+        assertEquals(8, journal.held());
+        assertEquals(992, backing.amount);
+
+        colony.transition(token, RequestState.CANCELLED);
+        assertEquals(SupplyStatus.ESCROW_ORPHANED,
+                BridgeLifecycleService.step(journal, colony, storage, warehouse, cursor).status());
+        assertEquals(8, journal.held());
+        assertEquals(992, backing.amount, "the device borrowed another principal's grant");
+
+        domain.grant(principal, EnumSet.of(SecurityPermissions.INJECT));
+        assertEquals(SupplyStatus.RECONCILED,
+                BridgeLifecycleService.step(journal, colony, storage, warehouse, cursor).status());
+        assertTrue(journal.isIdle());
+        assertEquals(1000, backing.amount);
+        assertEquals(0, warehouse.insertedTotal);
     }
 
     // ---------------------------------------------------------------- E

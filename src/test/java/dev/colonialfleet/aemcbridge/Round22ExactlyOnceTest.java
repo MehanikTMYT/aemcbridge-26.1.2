@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.minecolonies.api.colony.requestsystem.request.RequestState;
+
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
@@ -144,7 +146,7 @@ class Round22ExactlyOnceTest {
         }
 
         @Test
-        @DisplayName("1.4 a quarantined record never extracts and never delivers again, at any cycle count")
+        @DisplayName("1.4 a quarantined delivery leaves both stores untouched")
         void quarantineNeverMovesAnything() {
             var resumed = restart(anomalousInFlight(10, 10, 10));
             var storage = new FakePorts.Storage(64);
@@ -155,12 +157,58 @@ class Round22ExactlyOnceTest {
                 BridgeLifecycleService.step(resumed, view, storage, warehouse,
                         new RequestDiscoveryService.Cursor());
             }
-            assertEquals(64, storage.available, "a quarantined record went back to the ME network");
             assertEquals(0, warehouse.insertedTotal,
                     "a quarantined record was delivered, which is the duplication quarantine must not "
                             + "cause");
-            assertEquals(10, resumed.held(), "the quarantined quantity moved on its own");
-            assertEquals(0, storage.extractCalls, "the storage port was touched at all");
+            assertEquals(0, storage.extractCalls);
+            assertEquals(0, storage.insertCalls, "an ambiguous delivery must not enter ME");
+            assertEquals(64, storage.available);
+            assertEquals(10, resumed.held());
+        }
+
+        @Test
+        @DisplayName("Old unassociated holds remain manual-only after loading")
+        void oldOrphanIsNotEligibleForReturn() {
+            var oldJournal = new BridgeJournal();
+            oldJournal.adoptLegacyEscrow(cobble().copyWithCount(10));
+            var resumed = restart(oldJournal);
+            var storage = new FakePorts.Storage(54);
+
+            var outcome = BridgeLifecycleService.step(resumed, new FakeColonyView(COLONY), storage,
+                    new FakePorts.Warehouse(64), new RequestDiscoveryService.Cursor());
+
+            assertEquals(SupplyStatus.ESCROW_ORPHANED, outcome.status());
+            assertEquals(0, storage.insertCalls);
+            assertEquals(10, resumed.takeHeld().getCount());
+        }
+
+        @Test
+        @DisplayName("A captured return-in-flight marker is not replayed after loading")
+        void capturedReturnIsQuarantined() {
+            var world = new World(64, 64);
+            var token = world.colony.addExactRequest(cobble(), 10);
+            world.warehouse.realInsertOverride = 0L;
+            world.step();
+            world.colony.transition(token, RequestState.CANCELLED);
+
+            var captured = new ArrayList<BridgeJournal>();
+            world.journal.setDurability(() -> {
+                assertEquals(RequestLifecycle.ESCROW_RETURN_IN_FLIGHT, world.journal.record().state());
+                assertEquals(0, world.storage.insertCalls);
+                captured.add(restart(world.journal));
+            });
+            world.step();
+            assertEquals(1, captured.size());
+            assertEquals(64, world.storage.available);
+
+            // Model a load that sees the marker but cannot determine whether ME accepted it.
+            var resumed = captured.getFirst();
+            var outcome = BridgeLifecycleService.step(resumed, world.colony, world.storage,
+                    world.warehouse, new RequestDiscoveryService.Cursor());
+            assertEquals(SupplyStatus.ESCROW_ORPHANED, outcome.status());
+            assertEquals(RequestLifecycle.ESCROW_ORPHANED, resumed.record().state());
+            assertEquals(10, resumed.held());
+            assertEquals(1, world.storage.insertCalls, "the accepted return must not be replayed");
         }
 
         @Test
@@ -190,8 +238,8 @@ class Round22ExactlyOnceTest {
             var record = new EscrowRecord(RequestKey.ofToken(COLONY, FakeRequest.newToken()),
                     cobble(), 10, 10, 10, 0, RequestLifecycle.DELIVERY_IN_FLIGHT);
             var settled = record.settleInFlightAfterCrash();
-            assertEquals(RequestLifecycle.DELIVERY_IN_FLIGHT, settled.state(),
-                    "inFlight is zero here, so the settle rule must not fire at all");
+            assertEquals(RequestLifecycle.DELIVERED, settled.state());
+            assertEquals(record.key(), settled.key());
         }
     }
 
@@ -267,11 +315,11 @@ class Round22ExactlyOnceTest {
         }
 
         @Test
-        @DisplayName("2.4 only DELIVERY_IN_FLIGHT needs crash resolution, and it is the only ambiguous state")
-        void onlyOneStateIsAmbiguous() {
+        @DisplayName("2.4 only in-flight inserts require crash resolution")
+        void onlyInFlightInsertsAreAmbiguous() {
+            var ambiguous = EnumSet.of(RequestLifecycle.DELIVERY_IN_FLIGHT, RequestLifecycle.ESCROW_RETURN_IN_FLIGHT);
             for (RequestLifecycle state : RequestLifecycle.values()) {
-                assertEquals(state == RequestLifecycle.DELIVERY_IN_FLIGHT,
-                        state.needsCrashResolution(), state + " disagrees about being ambiguous");
+                assertEquals(ambiguous.contains(state), state.needsCrashResolution(), state.toString());
             }
         }
     }
@@ -400,10 +448,8 @@ class Round22ExactlyOnceTest {
         }
 
         @Test
-        @DisplayName("4.4 restart AFTER the insert but before local acknowledgement is not a state that can be persisted")
+        @DisplayName("4.4 a completed delivery step serializes the booked acknowledgement")
         void afterInsertBeforeAck() {
-            // The booking happens in the same call as the insert, so the only shapes a restart can
-            // find are "not yet delivered" and "delivered". This asserts that pair explicitly.
             var world = new World(64, 64);
             world.colony.addExactRequest(cobble(), 10);
             world.step();
@@ -455,8 +501,8 @@ class Round22ExactlyOnceTest {
     class CancellationAndDestruction {
 
         @Test
-        @DisplayName("5.1 cancellation after an escrow exists orphans it and keeps every item")
-        void cancellationKeepsItems() {
+        @DisplayName("5.1 cancellation after an escrow exists returns every item to the network")
+        void cancellationReturnsItems() {
             var world = new World(64, 64);
             var token = world.colony.addExactRequest(cobble(), 10);
             world.warehouse.realInsertOverride = 0L;
@@ -465,14 +511,15 @@ class Round22ExactlyOnceTest {
 
             world.colony.transition(token, com.minecolonies.api.colony.requestsystem.request.RequestState.COMPLETED);
             var outcome = world.step();
-            assertEquals(SupplyStatus.ESCROW_ORPHANED, outcome.status());
-            assertEquals(10, world.journal.held(), "cancellation destroyed the escrow");
+            assertEquals(SupplyStatus.RECONCILED, outcome.status());
+            assertEquals(0, world.journal.held(), "the escrow did not empty itself");
             assertNull(world.journal.activeKey());
+            assertEquals(64, world.storage.available, "the ten escrowed items are back in the network");
             world.conserved("after cancellation");
         }
 
         @Test
-        @DisplayName("5.2 a cancelled, orphaned escrow is never delivered to the dead request's destination")
+        @DisplayName("5.2 a cancelled escrow is never delivered to the dead request's destination")
         void cancelledEscrowIsNeverDelivered() {
             var world = new World(64, 64);
             var token = world.colony.addExactRequest(cobble(), 10);
@@ -487,7 +534,8 @@ class Round22ExactlyOnceTest {
             }
             assertEquals(0, world.warehouse.insertedTotal,
                     "an orphaned escrow was delivered to a request that no longer exists");
-            assertEquals(10, world.journal.held());
+            assertEquals(0, world.journal.held(), "the escrow went back to the network, not the warehouse");
+            assertEquals(64, world.storage.available);
         }
 
         @Test

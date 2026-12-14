@@ -138,7 +138,7 @@ public final class BridgeLifecycleService {
             RequestDiscoveryService.Cursor cursor) {
 
         if (journal.isBusy()) {
-            return continueOutstanding(journal, view, warehouse);
+            return continueOutstanding(journal, view, storage, warehouse);
         }
         return startNew(journal, view, storage, warehouse, cursor);
     }
@@ -200,10 +200,23 @@ public final class BridgeLifecycleService {
      */
     private static StepOutcome continueOutstanding(BridgeJournal journal,
             ColonyRequestView view,
+            StoragePort storage,
             WarehousePort warehouse) {
 
         EscrowRecord record = journal.record();
         RequestKey key = record.key();
+        if (record.state() == RequestLifecycle.ESCROW_RETURN_PENDING) {
+            return returnEscrow(journal, storage, key);
+        }
+        if (record.state() == RequestLifecycle.ESCROW_ORPHANED
+                || record.state() == RequestLifecycle.ESCROW_RETURN_IN_FLIGHT) {
+            if (record.held() == 0) {
+                journal.reconcile();
+                return new StepOutcome(SupplyStatus.RECONCILED, key, 0, 0, 0);
+            }
+            return new StepOutcome(SupplyStatus.ESCROW_ORPHANED, key, 0, 0, record.held());
+        }
+
         ReconciliationService.Verdict verdict = ReconciliationService.check(view, key);
 
         if (verdict == ReconciliationService.Verdict.UNAVAILABLE) {
@@ -225,20 +238,14 @@ public final class BridgeLifecycleService {
         }
 
         if (verdict == ReconciliationService.Verdict.SETTLED) {
-            // Cancelled, overruled, or served by somebody else, while this device was holding items.
-            // The association dies; the items do not.
+            if (journal.queueEscrowReturn()) {
+                return returnEscrow(journal, storage, key);
+            }
             journal.orphan();
             return new StepOutcome(SupplyStatus.ESCROW_ORPHANED, key, 0, 0, journal.held());
         }
 
         if (!record.state().mayDeliver()) {
-            // Round 22 hard guard. A quarantined record (ESCROW_ORPHANED, which is what
-            // EscrowRecord.settleInFlightAfterCrash now produces for an anomalous in-flight marker)
-            // still physically holds items, but it has no request to hand them to and it must never
-            // be offered to a destination -- that would be the one way quarantine could duplicate a
-            // delivery that had in fact landed. The null-key path above already reaches SETTLED and
-            // orphans, so this is unreachable today; it is asserted rather than assumed because the
-            // cost of it becoming reachable is exactly the failure mode this round exists to remove.
             return new StepOutcome(SupplyStatus.ESCROW_ORPHANED, key, 0, 0, record.held());
         }
 
@@ -246,7 +253,7 @@ public final class BridgeLifecycleService {
         // re-extracted here -- there is no call to the storage port on this path at all, which is the
         // structural reason a retry cannot duplicate.
         int held = record.held();
-        // Write-ahead before the destination is touched, and persist it: see step 6a in startNew.
+        // Mark the delivery in flight before touching the destination.
         journal.beginDelivery(held);
         journal.persistNow();
         long accepted = warehouse.insert(record.prototype(), held);
@@ -254,6 +261,22 @@ public final class BridgeLifecycleService {
         journal.bookDelivery(delivered);
         SupplyStatus status = journal.held() == 0 ? SupplyStatus.MOVED : SupplyStatus.MOVED_WITH_ESCROW;
         return new StepOutcome(status, key, 0, delivered, journal.held());
+    }
+
+    private static StepOutcome returnEscrow(BridgeJournal journal, StoragePort storage, @Nullable RequestKey key) {
+        EscrowRecord record = journal.record();
+        AEItemKey item = AEItemKey.of(record.prototype());
+        if (item != null) {
+            // A captured marker is ambiguous. Marking the chunk dirty cannot make ME and the bridge
+            // durable together; only a known accepted count may make the remainder retryable.
+            journal.beginEscrowReturn();
+            journal.persistNow();
+            long inserted = storage.insert(item, record.held());
+            int accepted = (int) Math.max(0, Math.min(inserted, record.held()));
+            journal.bookEscrowReturn(accepted);
+        }
+        SupplyStatus status = journal.isIdle() ? SupplyStatus.RECONCILED : SupplyStatus.ESCROW_ORPHANED;
+        return new StepOutcome(status, key, 0, 0, journal.held());
     }
 
     // ------------------------------------------------------------------ new work
@@ -326,15 +349,7 @@ public final class BridgeLifecycleService {
         //    journal alone; a crash here leaves a record that says "extracted N, delivered 0".
         journal.bookExtraction(extracted);
 
-        // 6a. WRITE AHEAD, then persist, then touch the destination.
-        //
-        // Round 21 measured what happens without this. The insert is a mutation of somebody else's
-        // inventory and the escrow is a number on our disk; the two writes cannot be made atomic from
-        // here. If the only persisted states are "holding N" and "delivered N", a crash between the
-        // successful insert and the booking leaves "holding N" on disk while the Warehouse already
-        // physically has the N -- and the resumed device delivers a second time. The marker makes
-        // that window a state the loader can recognise and settle exactly once instead of a state
-        // that silently reads as "please retry". See RequestLifecycle.DELIVERY_IN_FLIGHT.
+        // 6a. Mark the insert in flight. If a save captures this marker, quarantine on load.
         journal.beginDelivery(extracted);
         journal.persistNow();
 
@@ -342,7 +357,7 @@ public final class BridgeLifecycleService {
         long acceptedRaw = warehouse.insert(prototype, extracted);
         int delivered = (int) Math.max(0, Math.min(acceptedRaw, extracted));
         // Always booked, even at zero: booking zero is what clears the write-ahead marker, and a
-        // marker left standing would be settled as "delivered" on the next load.
+        // marker left standing would be quarantined on the next load.
         journal.bookDelivery(delivered);
 
         SupplyStatus status = journal.held() == 0 ? SupplyStatus.MOVED : SupplyStatus.MOVED_WITH_ESCROW;

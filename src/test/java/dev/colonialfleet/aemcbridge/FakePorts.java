@@ -23,10 +23,14 @@ final class FakePorts {
         boolean permitted = true;
         /** When set, the real extract yields this instead of the simulated figure. */
         Long modulateOverride;
+        long insertCapacity = Long.MAX_VALUE;
 
         long simulateCalls;
         long extractCalls;
         long extractedTotal;
+        long insertCalls;
+        long insertedTotal;
+        AEItemKey lastInsertedKey;
 
         Storage(long available) {
             this.available = available;
@@ -58,6 +62,19 @@ final class FakePorts {
         @Override
         public boolean isCraftable(AEItemKey key) {
             return craftable;
+        }
+
+        @Override
+        public long insert(AEItemKey key, long amount) {
+            insertCalls++;
+            long accepted = Math.min(amount, insertCapacity);
+            if (accepted > 0) {
+                lastInsertedKey = key;
+            }
+            insertCapacity -= accepted;
+            available += accepted;
+            insertedTotal += accepted;
+            return accepted;
         }
 
         @Override

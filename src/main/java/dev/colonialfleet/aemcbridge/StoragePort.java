@@ -15,7 +15,7 @@ import appeng.api.stacks.AEItemKey;
 /**
  * The bridge's entire view of AE2 network storage.
  * <p>
- * Deliberately three methods wide. The bridge asks the grid's ordinary storage service for an exact
+ * The bridge asks the grid's ordinary storage service for an exact
  * key and is told a number; it never asks <em>how</em> that key became reachable. Whether the stack
  * lives on a local drive, behind a P2P tunnel, or on the far side of a quantum link is invisible
  * here and must stay invisible -- see {@code auditTopologyNeutrality} in build.gradle, which fails
@@ -24,7 +24,7 @@ import appeng.api.stacks.AEItemKey;
  * There is intentionally <em>no</em> {@code hasPermission} method. Authorization is not something
  * the bridge performs; it is something the network's own security-aware storage decorator performs
  * when {@link #extract} is called with the device's action source. A denial is simply a return value
- * of {@code 0}.
+ * of {@code 0}. The same holds for {@link #insert} and the device's INJECT permission.
  */
 public interface StoragePort {
 
@@ -41,6 +41,15 @@ public interface StoragePort {
      * @return how many actually left the network.
      */
     long extract(AEItemKey key, long amount);
+
+    /**
+     * Offers up to {@code amount} of the exact {@code key} to the network as this device. Used only
+     * for the confirmed undelivered remainder of a settled request.
+     *
+     * @return how many actually entered the network. A secured or full network answers fewer than
+     *         {@code amount}; the remainder stays held for retry or manual collection.
+     */
+    long insert(AEItemKey key, long amount);
 
     /**
      * A read-only craftability query, used purely to distinguish {@link SupplyStatus#NOT_STORED} from

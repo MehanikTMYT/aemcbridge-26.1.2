@@ -17,17 +17,15 @@ import net.minecraft.world.level.storage.ValueOutput;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * The single persisted fact that makes the bridge crash-safe: what this device has irreversibly
- * taken out of an ME network, and how much of it has since been accepted by MineColonies.
+ * The device's accounting of what it has taken out of ME, less releases, and what MineColonies
+ * has accepted.
  *
  * <h2>The conservation identity</h2>
  * <pre>
  *   extracted == delivered + held()
  * </pre>
- * This is checked in the compact constructor, so an {@code EscrowRecord} that violates it cannot be
- * constructed -- not by a transition, not by a load from disk, not by a test. Every crash boundary
- * therefore restores a record that still balances, which is precisely the invariant the round is
- * about: items in flight are never zero and never two.
+ * This identity balances within the record. It does not attest to the contents of another saved
+ * inventory.
  *
  * <h2>Why {@code extracted} is capped at {@code needed}</h2>
  * {@link #remainingToExtract()} is what a retry is allowed to take. Because it is computed from the
@@ -38,7 +36,7 @@ import org.jetbrains.annotations.Nullable;
  *                  severed (see {@link RequestLifecycle#ESCROW_ORPHANED}).
  * @param prototype the exact item, count normalised to 1. Component identity is carried here.
  * @param needed    the full quantity the request asked for. Never changes for a given record.
- * @param extracted how many have irreversibly left the ME network for this request.
+ * @param extracted how many left ME for this request, minus items released from escrow.
  * @param delivered how many of those MineColonies has accepted.
  * @param state     where in the bridge lifecycle this record is.
  */
@@ -143,12 +141,8 @@ public record EscrowRecord(@Nullable RequestKey key,
     }
 
     /**
-     * Marks a delivery as ABOUT to be attempted, before the destination is touched.
-     * <p>
-     * This is the write-ahead half of the at-most-once rule. The caller must persist the record
-     * returned here <em>before</em> calling the destination, so that a crash during the insert leaves
-     * a record that says "a delivery of {@code inFlight} may have landed" instead of one that says
-     * "still holding, please retry". See {@link RequestLifecycle#DELIVERY_IN_FLIGHT}.
+     * Marks a delivery as about to be attempted, before the destination is touched. A save that
+     * contains this marker records an unknown outcome (see {@link RequestLifecycle#DELIVERY_IN_FLIGHT}).
      *
      * @throws IllegalStateException if more is marked in flight than is actually held.
      */
@@ -207,71 +201,21 @@ public record EscrowRecord(@Nullable RequestKey key,
     }
 
     /**
-     * Settles an in-flight marker found on disk after a restart, by <em>quarantining</em> it.
-     *
-     * <h2>Round 22 changed what this does, and the reason is a fact about Minecraft, not a preference</h2>
-     * Round 21 resolved the marker as "assume it was delivered". That is what destroyed items in the
-     * {@code C3-inverse} window: this escrow is a <em>number</em> ({@link #held()}), not a container,
-     * so crediting {@code inFlight} to {@code delivered} does not move anything -- it makes the
-     * quantity cease to exist. Nothing is left to drop when the block breaks, to retry, or even to
-     * count.
-     *
-     * <h2>Why the marker cannot legitimately be on disk at all</h2>
-     * {@code BridgeJournal.persistNow()} is wired to {@code BlockEntity.setChanged()}
-     * ({@code BridgeBlockEntity:132}), and {@code setChanged()} performs no I/O: it reaches
-     * {@code Level.blockEntityChanged} -&gt; {@code LevelChunk.markUnsaved()}, which only raises a
-     * flag ({@code Level.java:866-870}, {@code LevelChunk.java:178-184}). The bytes are written later,
-     * by the chunk-save pass, through {@code SerializableChunkData:398} -&gt;
-     * {@code LevelChunk.getBlockEntityNbtForSaving:459} -&gt; {@code saveWithFullMetadata}, on the
-     * server thread. The write-ahead, the insert and the booking are straight-line code inside one
-     * server tick ({@code BridgeLifecycleService:235-243}), and no chunk save can interleave with
-     * them. So by the time any {@code saveAdditional} runs, this record has already advanced past
-     * {@code DELIVERY_IN_FLIGHT}.
-     * <p>
-     * A record that nevertheless comes off disk in this state is therefore an <b>anomaly</b>: a
-     * corrupted or hand-edited region file, a torn save, or a downgraded world. It is not a normal
-     * crash boundary, and "silently destroy the player's items" is never the right answer to an
-     * anomaly.
-     *
-     * <h2>What quarantine guarantees</h2>
-     * <ul>
-     *   <li>the held quantity is preserved exactly -- {@code extracted} and {@code delivered} are
-     *       untouched, so {@link #held()} still reports the real number and
-     *       {@code BridgeBlockEntity.preRemoveSideEffects} still drops it;</li>
-     *   <li>the request association is severed ({@code key = null}), so the quantity can never be
-     *       credited to the request, and no false acknowledgement is possible;</li>
-     *   <li>{@link RequestLifecycle#ESCROW_ORPHANED} is not in {@code mayExtractMore()}, so nothing
-     *       further is ever taken out of the ME network for it;</li>
-     *   <li>{@code BridgeLifecycleService} routes an orphaned record to {@code SupplyStatus
-     *       .ESCROW_ORPHANED} and never re-offers it to a destination, so the bridge itself cannot
-     *       duplicate the delivery.</li>
-     * </ul>
-     * The residual ambiguity -- whether the anomalous insert had landed -- is handed to an operator
-     * as visible, physical items in a device, instead of being silently resolved in the one direction
-     * that annihilates them.
-     *
-     * @return the quarantined record, or {@code this} when there was nothing in flight.
+     * If an in-flight marker was saved, the destination's accepted count is unknown. Preserve the
+     * recorded remainder for manual recovery and never re-offer it to either inventory.
      */
     public EscrowRecord settleInFlightAfterCrash() {
-        if (state != RequestLifecycle.DELIVERY_IN_FLIGHT || inFlight <= 0) {
+        if (!state.needsCrashResolution()) {
             return this;
         }
-        if (held() <= 0) {
-            // Nothing is actually held, so there is nothing to preserve and nothing to lose. Clear
-            // the marker and keep the record's own accounting exactly as it stands.
-            return new EscrowRecord(key, prototype, needed, extracted, delivered, 0,
-                    delivered == extracted ? RequestLifecycle.DELIVERED
-                            : RequestLifecycle.EXTRACTED_TO_ESCROW);
+        if (state == RequestLifecycle.DELIVERY_IN_FLIGHT && held() == 0) {
+            return withState(RequestLifecycle.DELIVERED);
         }
-        return new EscrowRecord(null, prototype, needed, extracted, delivered, 0,
-                RequestLifecycle.ESCROW_ORPHANED);
+        return orphan();
     }
 
     /**
-     * Severs the link to a request that no longer exists, keeping every held item.
-     * <p>
-     * This is what cancellation does. It cannot destroy items, and it cannot credit them to the dead
-     * request either, because the key is dropped in the same step.
+     * Severs the link to a request and keeps the recorded remainder for manual recovery.
      */
     public EscrowRecord orphan() {
         return new EscrowRecord(null, prototype, needed, extracted, delivered,
@@ -321,6 +265,16 @@ public record EscrowRecord(@Nullable RequestKey key,
             // Refuse to resurrect a record that does not balance rather than trusting a corrupt file.
             return null;
         }
+        if (state == RequestLifecycle.ESCROW_RETURN_PENDING) {
+            if (extracted == delivered) {
+                return null;
+            }
+            if (key != null || inFlight != 0) {
+                // A return is eligible only once the request is detached and no delivery is pending.
+                return new EscrowRecord(null, prototype.get(), needed, extracted, delivered,
+                        RequestLifecycle.ESCROW_ORPHANED);
+            }
+        }
         if (inFlight < 0 || inFlight > extracted - delivered) {
             // A marker that promises more than is held is corrupt. Clamping rather than rejecting is
             // deliberate: the record itself still balances, and dropping it would throw away a real
@@ -329,9 +283,6 @@ public record EscrowRecord(@Nullable RequestKey key,
         }
         EscrowRecord loaded = new EscrowRecord(key, prototype.get(), needed, extracted, delivered,
                 inFlight, state);
-        // THE recovery rule. A record that was written ahead of an insert and then survived a crash
-        // is settled here, once, at the moment it comes off disk -- so no later code path can see an
-        // ambiguous record and be tempted to retry it.
         return loaded.settleInFlightAfterCrash();
     }
 

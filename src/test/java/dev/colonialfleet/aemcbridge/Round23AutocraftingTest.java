@@ -977,15 +977,15 @@ class Round23AutocraftingTest {
         }
 
         @Test
-        @DisplayName("9.2 the storage port is UNCHANGED -- crafting did not leak into it")
+        @DisplayName("9.2 the storage port carries no crafting vocabulary -- crafting lives in its own port")
         void storagePortIsUntouched() {
             var names = java.util.Arrays.stream(StoragePort.class.getDeclaredMethods())
                     .map(java.lang.reflect.Method::getName)
                     .sorted()
                     .toList();
-            assertEquals(List.of("extract", "extractPermittedForStatusReport", "isCraftable",
+            assertEquals(List.of("extract", "extractPermittedForStatusReport", "insert", "isCraftable",
                     "simulateExtract"), names,
-                    "Round 23 must add a port, not widen the Round-19..22 one");
+                    "crafting operations belong to the separate crafting port");
         }
 
         @Test

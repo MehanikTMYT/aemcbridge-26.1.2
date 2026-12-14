@@ -19,7 +19,9 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Binds {@link ColonyRequestView} to a real MineColonies colony, through public
@@ -28,11 +30,16 @@ import java.util.List;
  * <h2>The three public APIs this is built on, and why each</h2>
  * <ul>
  * <li>{@code IColony.getCitizenManager().getCitizens()} -- the enumerable, index-stable-per-cycle
- *     population. Requests in MineColonies are made <em>by</em> citizens and are stored on their work
- *     building, so this is where the open ones are reachable from.</li>
- * <li>{@code IBuilding.getOpenRequests(int citizenId)} -- the building's own list of that citizen's
- *     open requests. This is MineColonies' published accessor; nothing is read out of a
- *     {@code core.*} field and nothing is reflected.</li>
+ *     population. The citizen walk is the scan's bounded cursor space.</li>
+ * <li>{@code IBuilding.getOpenRequests(int citizenId)} -- the building's own list of open requests
+ *     keyed by citizen id. This is MineColonies' published accessor; nothing is read out of a
+ *     {@code core.*} field and nothing is reflected. Two keys matter: the citizen's own id, and the
+ *     reserved index {@code -1}, under which MineColonies files <em>hut-owned</em> requests -- those
+ *     created through the no-citizen overload {@code AbstractBuilding.createRequest(requested,
+ *     async)}, which is exactly how {@code BuildingResourcesModule} files the builder's standard
+ *     material requests. Reading only citizen-keyed lists made every hut-owned request invisible to
+ *     discovery (Stage 3.1.3 Wave 4 differential matrix, cell b2: {@code requestsInspected=0}
+ *     while the very same request was matchable by {@link ExactRequestTarget}).</li>
  * <li>{@code IColony.getRequestManager().getRequestForToken(IToken)} -- the authoritative re-lookup
  *     by persistent identity. This is the reconciliation path: it is the only way to ask "is the
  *     request I serviced still a thing?" without keeping a stale copy of someone else's state.</li>
@@ -45,6 +52,15 @@ import java.util.List;
  * every claim is re-validated against the live request before anything moves.
  */
 public final class LiveColonyRequestView implements ColonyRequestView {
+
+    /**
+     * The reserved citizen id under which MineColonies stores <em>hut-owned</em> requests:
+     * {@code AbstractBuilding.createRequest(requested, async)} calls
+     * {@code addRequestToMaps(-1, token, ...)}, and that is the overload {@code BuildingResourcesModule}
+     * uses to file the builder's standard material requests. A view that only ever asks for
+     * citizen-keyed lists never sees them.
+     */
+    static final int HUT_OWNED_REQUEST_INDEX = -1;
 
     @Nullable
     private final IColony colony;
@@ -93,8 +109,27 @@ public final class LiveColonyRequestView implements ColonyRequestView {
         if (workBuilding == null) {
             return List.of();
         }
-        Collection<IRequest<?>> open = workBuilding.getOpenRequests(citizen.getId());
-        return open == null ? List.of() : new ArrayList<>(open);
+        // Citizen-owned first, then the building's own hut-owned requests (index -1). Both lists
+        // come from the same published accessor, so the cost stays one work building per inspected
+        // citizen; the dedup keeps a request that somehow appears under both keys offered once.
+        // Known scope limit, documented rather than papered over: a hut-owned request on a building
+        // with no worker at all is still unreachable through this walk. Every workerless building
+        // is outside the citizen walk by construction, and widening to colony-wide building
+        // enumeration is exactly the unbounded scan this class exists to avoid.
+        LinkedHashSet<IRequest<?>> merged = new LinkedHashSet<>();
+        addAll(workBuilding.getOpenRequests(citizen.getId()), merged);
+        addAll(workBuilding.getOpenRequests(HUT_OWNED_REQUEST_INDEX), merged);
+        return new ArrayList<>(merged);
+    }
+
+    private static void addAll(@Nullable Collection<IRequest<?>> source, Set<IRequest<?>> target) {
+        if (source != null) {
+            for (IRequest<?> request : source) {
+                if (request != null) {
+                    target.add(request);
+                }
+            }
+        }
     }
 
     @Override

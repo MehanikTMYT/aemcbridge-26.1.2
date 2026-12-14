@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import appeng.api.stacks.AEItemKey;
+
 import com.minecolonies.api.colony.requestsystem.request.RequestState;
 
 import net.minecraft.core.RegistryAccess;
@@ -447,66 +449,94 @@ class Round21CrashBoundaryTest {
     @DisplayName("I. cancellation / external fulfilment policy")
     class CancellationPolicy {
 
-        /**
-         * The Round 21 policy, stated rather than implied:
-         * <ul>
-         *   <li>the escrow is PRESERVED and stays recoverable;</li>
-         *   <li>the dead request receives nothing further;</li>
-         *   <li>no item is destroyed and none is duplicated;</li>
-         *   <li>the items are NOT pushed back into the ME network, because that would be an INJECT,
-         *       and the bridge's permission contract is DEVICE + EXTRACT only.</li>
-         * </ul>
-         */
         @Test
-        @DisplayName("I-policy a cancelled request orphans the escrow: items kept, key dropped, no INJECT")
-        void cancelledRequestOrphansEscrow() {
+        @DisplayName("I-policy cancellation returns only what the Warehouse did not accept")
+        void cancelledRequestReturnsRemainder() {
             var world = new World(64, 64);
             var token = world.colony.addExactRequest(cobble(), 10);
-            world.warehouse.realInsertOverride = 0L;
+            world.warehouse.realInsertOverride = 4L;
             world.step();
-            assertEquals(10, world.journal.held());
+            assertEquals(6, world.journal.held());
 
             world.colony.transition(token, RequestState.CANCELLED);
             var outcome = world.step();
 
-            assertEquals(SupplyStatus.ESCROW_ORPHANED, outcome.status());
-            assertEquals(10, world.journal.held(), "cancellation destroyed the escrow");
-            assertNull(world.journal.activeKey(), "the escrow is still bound to a dead request");
-            assertEquals(54, world.storage.available,
-                    "the items were pushed back into the network, which would require INJECT");
+            assertEquals(SupplyStatus.RECONCILED, outcome.status());
+            assertEquals(RequestKey.ofToken(COLONY, token), outcome.key());
+            assertEquals(0, world.journal.held(), "the escrow did not empty itself");
+            assertNull(world.journal.activeKey());
+            assertEquals(60, world.storage.available);
+            assertEquals(6, world.storage.insertedTotal);
+            assertEquals(4, world.warehouse.insertedTotal);
+            assertEquals(1, world.warehouse.insertCalls);
             world.assertConserved("after a cancellation");
-        }
-
-        @Test
-        @DisplayName("I-policy the orphaned escrow survives a restart and is still recoverable by hand")
-        void orphanSurvivesRestartAndIsRecoverable() {
-            var world = new World(64, 64);
-            var token = world.colony.addExactRequest(cobble(), 10);
-            world.warehouse.realInsertOverride = 0L;
-            world.step();
-            world.colony.transition(token, RequestState.CANCELLED);
-            world.step();
 
             world.crashAndRestart();
-            assertEquals(10, world.journal.held(), "the orphaned escrow was lost across a restart");
-            assertNull(world.journal.activeKey());
-
-            ItemStack recovered = world.journal.takeHeld();
-            assertEquals(10, recovered.getCount(), "manual recovery returned the wrong quantity");
-            assertTrue(ItemStack.isSameItemSameComponents(recovered, cobble()),
-                    "manual recovery returned a different item");
-            assertEquals(0, world.journal.held());
+            world.step();
+            assertEquals(1, world.storage.insertCalls, "the saved return was replayed");
         }
 
         @Test
-        @DisplayName("I-policy an orphaned device never starts new work while it is still holding")
-        void orphanBlocksNewWork() {
+        @DisplayName("I-policy only the unaccepted remainder survives a partial return and remains collectable")
+        void partialReturnSurvivesRestartAndIsRecoverable() {
+            var world = new World(64, 64);
+            ItemStack named = cobble();
+            named.set(DataComponents.CUSTOM_NAME, net.minecraft.network.chat.Component.literal("Held stock"));
+            var token = world.colony.addExactRequest(named, 10);
+            world.warehouse.realInsertOverride = 0L;
+            world.step();
+            world.colony.transition(token, RequestState.CANCELLED);
+
+            world.storage.insertCapacity = 4;
+            assertEquals(SupplyStatus.ESCROW_ORPHANED, world.step().status());
+            assertEquals(4, world.storage.insertedTotal);
+            assertEquals(AEItemKey.of(named), world.storage.lastInsertedKey);
+            assertEquals(6, world.journal.held());
+
+            world.crashAndRestart();
+            assertEquals(RequestLifecycle.ESCROW_RETURN_PENDING, world.journal.record().state());
+            assertNull(world.journal.activeKey());
+            assertEquals(SupplyStatus.ESCROW_ORPHANED, world.step().status(), "no additional room opened");
+
+            ItemStack recovered = world.journal.takeHeld();
+            assertEquals(6, recovered.getCount());
+            assertTrue(ItemStack.isSameItemSameComponents(recovered, named));
+            assertTrue(world.journal.isIdle());
+            assertEquals(64, world.storage.available + recovered.getCount());
+        }
+
+        @Test
+        @DisplayName("I-policy a saved hold returns after the original request is cancelled")
+        void confirmedHoldAutoReturnsAfterRestart() {
             var world = new World(64, 64);
             var token = world.colony.addExactRequest(cobble(), 10);
             world.warehouse.realInsertOverride = 0L;
             world.step();
             world.colony.transition(token, RequestState.CANCELLED);
+
+            world.crashAndRestart();
+            var outcome = world.step();
+            assertEquals(SupplyStatus.RECONCILED, outcome.status());
+            assertEquals(0, world.journal.held());
+            assertEquals(64, world.storage.available);
+            world.assertConserved("after returning the saved hold");
+        }
+
+        @Test
+        @DisplayName("I-policy a refused return blocks new work and retries after a save and reload")
+        void refusedReturnRetriesAfterRestart() {
+            var world = new World(64, 64);
+            var token = world.colony.addExactRequest(cobble(), 10);
+            world.warehouse.realInsertOverride = 0L;
             world.step();
+            world.colony.transition(token, RequestState.CANCELLED);
+
+            // The network refuses writes: the auto-return cannot empty the escrow.
+            world.storage.insertCapacity = 0;
+            assertEquals(SupplyStatus.ESCROW_ORPHANED, world.step().status());
+            assertEquals(10, world.journal.held(), "the refused return lost the escrow");
+            assertNull(world.journal.activeKey());
+            assertEquals(0, world.storage.insertedTotal);
 
             // A second, perfectly serviceable request appears.
             world.colony.addExactRequest(new ItemStack(Items.DIRT), 5);
@@ -515,8 +545,17 @@ class Round21CrashBoundaryTest {
                 world.step();
             }
             assertEquals(extractCalls, world.storage.extractCalls,
-                    "a device holding an orphaned escrow started a second extraction");
+                    "a device holding an unreturned orphaned escrow started a second extraction");
             assertEquals(10, world.journal.held());
+
+            // Settlement is already known; a later colony unload cannot turn it back into a live request.
+            world.crashAndRestart();
+            world.colony.setAvailable(false);
+            world.storage.insertCapacity = 10;
+            assertEquals(SupplyStatus.RECONCILED, world.step().status());
+            assertEquals(0, world.journal.held());
+            assertEquals(10, world.storage.insertedTotal);
+            assertEquals(64, world.storage.available);
         }
 
         @Test
@@ -531,24 +570,24 @@ class Round21CrashBoundaryTest {
             world.colony.transition(token, RequestState.RECEIVED);
             var outcome = world.step();
 
-            assertEquals(SupplyStatus.ESCROW_ORPHANED, outcome.status());
-            assertEquals(10, world.journal.held(), "external fulfilment destroyed the escrow");
-            assertEquals(54, world.storage.available);
+            assertEquals(SupplyStatus.RECONCILED, outcome.status());
+            assertEquals(0, world.journal.held(), "the escrow did not empty itself");
+            assertEquals(64, world.storage.available);
             world.assertConserved("after external fulfilment");
         }
 
         @Test
-        @DisplayName("I-policy the bridge asks for no INJECT anywhere: the storage port cannot even express one")
-        void noInjectInTheContract() {
-            var names = java.util.Arrays.stream(StoragePort.class.getDeclaredMethods())
-                    .map(java.lang.reflect.Method::getName)
-                    .sorted()
-                    .toList();
-            assertFalse(names.contains("insert"),
-                    "the storage port gained a way to put items back into the ME network; that is an "
-                            + "INJECT and it is outside this round's permission contract");
-            assertEquals(java.util.List.of("extract", "extractPermittedForStatusReport", "isCraftable",
-                    "simulateExtract"), names);
+        @DisplayName("I-policy a completed delivery never inserts into ME")
+        void insertIsReturnOnly() {
+            var world = new World(64, 64);
+            var token = world.colony.addExactRequest(cobble(), 10);
+            world.step();
+            world.colony.transition(token, RequestState.COMPLETED);
+            world.step();
+
+            assertEquals(0, world.storage.insertCalls);
+            assertEquals(54, world.storage.available);
+            assertEquals(10, world.warehouse.insertedTotal);
         }
     }
 

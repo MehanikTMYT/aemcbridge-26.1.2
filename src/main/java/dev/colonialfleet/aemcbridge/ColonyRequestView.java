@@ -44,9 +44,11 @@ public interface ColonyRequestView {
 
     /**
      * @param citizenIndex a value in {@code [0, citizenCount())}.
-     * @return the open requests of that citizen's work building, never {@code null}. An
-     *         out-of-range index yields an empty list rather than throwing, because the colony can
-     *         shrink between two scan cycles.
+     * @return the open requests reachable from that citizen's work building: the citizen's own
+     *         requests plus the building's hut-owned requests (MineColonies' reserved index
+     *         {@code -1}, see {@link LiveColonyRequestView#HUT_OWNED_REQUEST_INDEX}), never
+     *         {@code null}. An out-of-range index yields an empty list rather than throwing,
+     *         because the colony can shrink between two scan cycles.
      */
     List<IRequest<?>> openRequestsAt(int citizenIndex);
 

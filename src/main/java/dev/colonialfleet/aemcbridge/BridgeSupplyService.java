@@ -106,45 +106,30 @@ public final class BridgeSupplyService {
             return null;
         }
 
-        IColony colony = resolveColony(binding);
-        IWareHouse warehouse = resolveWarehouse(colony, binding);
-        ColonyRequestView view = new LiveColonyRequestView(colony, binding.colonyId());
-
-        if (colony == null || warehouse == null) {
-            // The colony or its Warehouse cannot be reached. A device holding an escrow must be told
-            // this rather than being asked to conclude anything, so the step still runs with an
-            // unavailable view: it will hold, not orphan, not reconcile. The crafting half is handed
-            // no port for the same reason -- an unreachable colony must never look like a cancellation
-            // to a live crafting job.
-            return BridgeLifecycleService.stepWithCrafting(device.getJournal(), device.getCraftJournal(),
-                    unavailableView(binding.colonyId()), NULL_STORAGE, null, NULL_WAREHOUSE,
-                    device.getCursor());
-        }
-
         IGridNode node = device.getMainNode().getNode();
         IGrid grid = node != null && node.isActive() ? node.getGrid() : null;
-        WarehousePort warehousePort = new RackWarehousePort(level, warehouse);
-
-        if (grid == null) {
-            // AE2 temporarily offline. A pending delivery must still be able to complete -- the items
-            // are already out of the network and belong to the colony's transaction, not to AE2 --
-            // so the step runs with a storage port that can never yield anything new, and with no
-            // crafting port at all: an offline grid is not evidence about a job.
-            return BridgeLifecycleService.stepWithCrafting(device.getJournal(), device.getCraftJournal(),
-                    view, NULL_STORAGE, null, warehousePort, device.getCursor());
-        }
 
         // The action source names the DEVICE, never the player who clicked. AE2 resolves a
         // player-bearing source to a player principal and never consults the machine, so passing the
-        // player here would quietly convert this device's action into that player's action. The same
-        // source authorises the storage side and the crafting side, which is what makes CRAFT and
-        // EXTRACT two independent answers about ONE principal rather than about two identities.
+        // player here would quietly convert this device's action into that player's action.
         IActionSource deviceSource = IActionSource.ofMachine(device);
-        StoragePort storage = new GridStoragePort(grid, deviceSource);
-        CraftingPort crafting = new GridCraftingPort(grid, level, deviceSource, device);
+        StoragePort storage = grid == null ? NULL_STORAGE : new GridStoragePort(grid, deviceSource);
 
+        IColony colony = resolveColony(binding);
+        IWareHouse warehouse = resolveWarehouse(colony, binding);
+        if (colony == null || warehouse == null) {
+            // Unavailability cannot settle a live request. A confirmed return, already detached
+            // from its request, can still use the grid.
+            return BridgeLifecycleService.stepWithCrafting(device.getJournal(), device.getCraftJournal(),
+                    new LiveColonyRequestView(null, binding.colonyId()), storage, null, NULL_WAREHOUSE,
+                    device.getCursor());
+        }
+
+        // An offline grid still allows delivery of items already held for a live request.
+        ColonyRequestView view = new LiveColonyRequestView(colony, binding.colonyId());
+        CraftingPort crafting = grid == null ? null : new GridCraftingPort(grid, level, deviceSource, device);
         return BridgeLifecycleService.stepWithCrafting(device.getJournal(), device.getCraftJournal(),
-                view, storage, crafting, warehousePort, device.getCursor());
+                view, storage, crafting, new RackWarehousePort(level, warehouse), device.getCursor());
     }
 
     /**
@@ -167,12 +152,8 @@ public final class BridgeSupplyService {
         return null;
     }
 
-    private static ColonyRequestView unavailableView(int colonyId) {
-        return new LiveColonyRequestView(null, colonyId);
-    }
-
     /**
-     * A storage port that is present but can never yield anything.
+     * A storage port that can neither yield nor accept items while AE2 is offline.
      * <p>
      * Used when AE2 is offline. It is not a mock of a decision: it reports no permission and no
      * stock, which is exactly what an unreachable network is, and it makes the "AE temporarily
@@ -187,6 +168,11 @@ public final class BridgeSupplyService {
 
         @Override
         public long extract(AEItemKey key, long amount) {
+            return 0;
+        }
+
+        @Override
+        public long insert(AEItemKey key, long amount) {
             return 0;
         }
 

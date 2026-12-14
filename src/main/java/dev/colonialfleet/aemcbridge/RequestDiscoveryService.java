@@ -128,9 +128,15 @@ public final class RequestDiscoveryService {
                 requestsInspected++;
                 ExactRequestTarget target = ExactRequestTarget.tryResolve(view.colonyId(), request);
                 if (target != null) {
-                    // Resume on the SAME citizen next cycle. If this claim is refused (the device is
-                    // busy) the next cycle re-offers the same request rather than skipping past it.
-                    cursor.advanceTo(index);
+                    // Round-robin fairness: resume PAST this citizen next cycle. The device is idle
+                    // whenever it scans, so a found target that cannot be served right now (short
+                    // stock, full warehouse, no grant) must not pin the cursor: re-offering the same
+                    // citizen every cycle would starve every later citizen behind an unsatisfiable
+                    // request. Retrying is still guaranteed -- once per full round instead of every
+                    // cycle -- and a single-citizen colony is unaffected ((index + 1) % 1 == 0).
+                    // A serviced request also moves on: it is open, so it will be re-found next round
+                    // if it is still eligible.
+                    cursor.advanceTo((index + 1) % population);
                     return new ScanResult(target, citizensInspected, requestsInspected);
                 }
             }

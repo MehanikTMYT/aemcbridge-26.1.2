@@ -265,6 +265,37 @@ class Round20LifecycleTest {
         }
 
         @Test
+        @DisplayName("C4 a request that cannot be served does not starve a later satisfiable one")
+        void shortfallDoesNotPinTheCursor() {
+            var world = new World(19, 64);
+            IToken<?> large = world.colony.addExactRequest(cobble(), 45); // citizen 0: 45 > 19 stored
+            IToken<?> small = world.colony.addExactRequest(cobble(), 19); // citizen 1: exactly coverable
+
+            assertEquals(SupplyStatus.PARTIAL_STORED_FULL_QUANTITY_REQUIRED, world.step().status(),
+                    "the full-quantity guard must refuse the large request");
+            assertEquals(SupplyStatus.MOVED, world.step().status(),
+                    "the satisfiable citizen behind the shortfall must be reached on the next cycle");
+            assertEquals(19, world.warehouse.insertedTotal);
+            assertEquals(0, world.storage.available);
+            assertEquals(0, world.journal.held());
+            world.assertConserved();
+
+            // The small request is delivered; the bridge waits for the colony to settle it.
+            assertEquals(SupplyStatus.AWAITING_RECONCILIATION, world.step().status());
+            world.colony.transition(small, RequestState.COMPLETED);
+            assertEquals(SupplyStatus.RECONCILED, world.step().status());
+            assertTrue(world.journal.isIdle(), "the device is free for the next round");
+
+            // All 19 cobble moved, so the retried large request now classifies as NOT_STORED; the
+            // status itself proves the scan came back around to citizen 0 after serving citizen 1.
+            var retry = world.step();
+            assertEquals(SupplyStatus.NOT_STORED, retry.status(),
+                    "the retry guarantee survives the round-robin: citizen 0 is scanned again");
+            assertEquals(RequestKey.ofToken(world.colony.colonyId(), large), retry.key(),
+                    "the retried step must be attributed to the large request");
+        }
+
+        @Test
         @DisplayName("C6 the measured cost at 1 / 10 / 100 devices stays linear in devices, not in world size")
         void measuredCost() {
             // One colony of 300 citizens, each with one non-servicable request: the worst realistic
@@ -680,7 +711,7 @@ class Round20LifecycleTest {
         }
 
         @Test
-        @DisplayName("G-F the request is already fulfilled but an escrow still exists -> orphaned, never destroyed")
+        @DisplayName("G-F the request is already fulfilled but an escrow still exists -> returned to the network")
         void restartWithSettledRequestAndLiveEscrow() {
             var before = new World(64, 64);
             IToken<?> token = before.colony.addExactRequest(cobble(), 10);
@@ -693,9 +724,10 @@ class Round20LifecycleTest {
             World after = restartWith(before);
             var outcome = after.step();
 
-            assertEquals(SupplyStatus.ESCROW_ORPHANED, outcome.status());
-            assertEquals(10, after.held(), "the items are still here");
-            assertNull(after.journal.activeKey(), "but no longer credited to the dead request");
+            assertEquals(SupplyStatus.RECONCILED, outcome.status());
+            assertEquals(0, after.held(), "the escrow was returned, not kept");
+            assertEquals(64, after.storage.available, "the ten items are back in the network");
+            assertNull(after.journal.activeKey());
             after.assertConserved();
         }
 
@@ -822,8 +854,8 @@ class Round20LifecycleTest {
     class Cancellation {
 
         @Test
-        @DisplayName("I1 cancelling a request while an escrow exists never destroys the escrow")
-        void cancellationKeepsItems() {
+        @DisplayName("I1 cancelling a request returns the confirmed remainder to ME")
+        void cancellationReturnsEscrow() {
             var world = new World(64, 64);
             IToken<?> token = world.colony.addExactRequest(cobble(), 10);
             world.warehouse.realInsertOverride = 0L;
@@ -833,39 +865,49 @@ class Round20LifecycleTest {
             world.colony.transition(token, RequestState.CANCELLED);
             var outcome = world.step();
 
-            assertEquals(SupplyStatus.ESCROW_ORPHANED, outcome.status());
-            assertEquals(10, world.held());
+            assertEquals(SupplyStatus.RECONCILED, outcome.status());
+            assertEquals(0, world.held(), "the escrow did not empty itself");
+            assertEquals(64, world.storage.available,
+                    "the ten escrowed items did not land back in the network");
             world.assertConserved();
         }
 
         @Test
         @DisplayName("I2 a request deleted outright is handled the same way")
-        void deletedRequestKeepsItems() {
+        void deletedRequestReturnsEscrow() {
             var world = new World(64, 64);
             IToken<?> token = world.colony.addExactRequest(cobble(), 10);
             world.warehouse.realInsertOverride = 0L;
             world.step();
 
             world.colony.forget(token);
-            assertEquals(SupplyStatus.ESCROW_ORPHANED, world.step().status());
-            assertEquals(10, world.held());
+            assertEquals(SupplyStatus.RECONCILED, world.step().status());
+            assertEquals(0, world.held());
+            assertEquals(64, world.storage.available);
         }
 
         @Test
-        @DisplayName("I3 an orphaned escrow is collectable and the collection balances")
+        @DisplayName("I3 a refused return is collectable by hand")
         void orphanedEscrowIsCollectable() {
             var world = new World(64, 64);
             IToken<?> token = world.colony.addExactRequest(cobble(), 10);
             world.warehouse.realInsertOverride = 0L;
             world.step();
             world.colony.transition(token, RequestState.CANCELLED);
-            world.step();
+            world.storage.insertCapacity = 0;
+            assertEquals(SupplyStatus.ESCROW_ORPHANED, world.step().status());
+            assertNull(world.journal.activeKey());
 
             ItemStack collected = world.journal.takeHeld();
 
             assertEquals(10, collected.getCount());
             assertEquals(0, world.held());
             assertTrue(world.journal.isIdle(), "collecting the last orphaned item closes the record");
+            world.storage.insertCapacity = 10;
+            BridgeLifecycleService.step(world.journal, world.colony, world.storage, world.warehouse,
+                    new RequestDiscoveryService.Cursor());
+            assertEquals(54, world.storage.available, "a collected remainder cannot also go to ME");
+            assertEquals(64, world.storage.available + collected.getCount());
         }
 
         @Test

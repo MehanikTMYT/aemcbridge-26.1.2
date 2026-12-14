@@ -82,7 +82,7 @@ class TopologyNeutralityTest {
                 .sorted()
                 .toList();
         assertEquals(
-                List.of("extract", "extractPermittedForStatusReport", "isCraftable", "simulateExtract"),
+                List.of("extract", "extractPermittedForStatusReport", "insert", "isCraftable", "simulateExtract"),
                 methodNames,
                 "no method here may describe where an item lives, only what it is");
     }

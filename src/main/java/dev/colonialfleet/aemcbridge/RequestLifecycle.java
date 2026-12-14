@@ -20,11 +20,8 @@ package dev.colonialfleet.aemcbridge;
  * these states describe is solely <em>how much the bridge has irreversibly moved so far</em>, which
  * is the only thing a crash can leave inconsistent.
  *
- * <h2>The ordering is the safety argument</h2>
- * The escrow accounting in {@link EscrowRecord} is written before each irreversible step is
- * <em>reported</em> and read back after every load, so at any crash boundary the persisted state
- * says exactly how many items the device is holding. No state permits a second extraction for a
- * quantity already extracted.
+ * The bridge books each confirmed move in {@link EscrowRecord}. The journal tracks custody at
+ * the last save; it does not commit atomically with a separate inventory.
  */
 public enum RequestLifecycle {
 
@@ -35,54 +32,14 @@ public enum RequestLifecycle {
     AE_CHECKED,
 
     /**
-     * Items have really left the ME network and are held by this device. This is the only state in
-     * which a crash can leave the device holding items whose destination has not yet accepted them.
+     * Items have left ME and the bridge has a confirmed, undelivered remainder for this request.
      */
     EXTRACTED_TO_ESCROW,
 
     /**
-     * A delivery has been <em>written ahead</em> and may or may not have physically landed.
-     *
-     * <h2>Why this state has to exist</h2>
-     * The bridge's escrow is a number on disk; a delivery is a mutation of somebody else's inventory.
-     * Those two writes cannot be made atomic from here. Without a marker, the only persisted states
-     * are "holding N" and "delivered N", and a crash in between leaves "holding N" on disk while the
-     * Warehouse physically already has the N. Resuming from that record retries the delivery and the
-     * colony receives the items <b>twice</b>. Round 21 measured exactly that
-     * ({@code Round21CrashBoundaryTest} case C3).
-     *
-     * <h2>Round 22: this marker is an in-tick invariant, not a durable state</h2>
-     * Round 21 wrote the paragraph above believing that {@code persistNow()} put these bytes on disk.
-     * It does not. The hook is {@code BlockEntity.setChanged()} ({@code BridgeBlockEntity:132}),
-     * which performs no I/O at all -- it reaches {@code Level.blockEntityChanged}
-     * ({@code Level.java:866-870}) and then {@code LevelChunk.markUnsaved()}
-     * ({@code LevelChunk.java:178-184}), both of which only raise a flag. The actual serialisation
-     * happens later, in the chunk-save pass, at {@code SerializableChunkData:398} ->
-     * {@code LevelChunk.getBlockEntityNbtForSaving:459} -> {@code saveWithFullMetadata}.
-     * <p>
-     * The write-ahead, the insert and the booking are straight-line code on the server thread inside
-     * one tick ({@code BridgeLifecycleService:235-243}); no chunk save can interleave with them.
-     * Therefore <b>this state never reaches disk through the normal flow</b>, and neither the
-     * duplication window it was built for nor the loss window it created is reachable in a running
-     * game. Both were artefacts of a test model that treated the bridge journal and the destination
-     * rack as independent durability domains, when in fact both are chunk NBT written by the same
-     * world save -- together with the ME cell the items came from.
-     *
-     * <h2>What the marker is still worth</h2>
-     * It keeps the in-tick accounting honest (a quantity is never simultaneously "held" and "being
-     * handed over"), and it gives the loader a recognisable signature for an <em>anomalous</em>
-     * record -- a corrupt, torn or hand-edited save. Round 22 resolves that signature by
-     * quarantining the quantity rather than assuming it landed: see
-     * {@link EscrowRecord#settleInFlightAfterCrash()}. Quarantine preserves the items, refuses to
-     * credit them to the request, and refuses to extract or deliver anything more for it, so neither
-     * a silent loss nor a bridge-performed duplication is possible.
-     *
-     * <h2>Why no MineColonies fact could have settled it instead</h2>
-     * {@code IRequest.getDeliveries()} is the closest candidate and is not usable: it is written by
-     * MineColonies' own resolvers when they pick stock <em>up</em>, so it lags the physical insert by
-     * at least one resolver cycle and cannot attribute a delivery to a particular device. Counting
-     * the destination's contents is no better, because other actors add and remove stock freely.
-     * This remains true in Round 22 and is why the bridge builds nothing on an imagined ACK.
+     * A Warehouse insert has been attempted or is about to be attempted. If this marker is loaded,
+     * the bridge cannot attribute any stock in the Warehouse to that attempt. It keeps the hold
+     * quarantined for an operator.
      */
     DELIVERY_IN_FLIGHT,
 
@@ -96,20 +53,22 @@ public enum RequestLifecycle {
     RECONCILED,
 
     /**
-     * The request went away (cancelled, overruled, completed by someone else, colony unloaded) while
-     * this device was still holding items for it.
-     * <p>
-     * The items are <em>not</em> destroyed and the record is <em>not</em> dropped: the association
-     * with the dead request is severed so the escrow can never be credited to it, and the remainder
-     * stays physically in the device until an operator collects it or the block is broken, which
-     * drops it. Cancellation must never be able to delete an item.
+     * Manual recovery only. Old saves used this state for both cancellations and quarantined
+     * deliveries, so it cannot establish that the hold is safe to return automatically.
      */
-    ESCROW_ORPHANED;
+    ESCROW_ORPHANED,
+
+    /** A settled request's confirmed undelivered remainder can be returned to ME. */
+    ESCROW_RETURN_PENDING,
+
+    /** An ME insert is in progress. A saved marker has no known result and requires manual recovery. */
+    ESCROW_RETURN_IN_FLIGHT;
 
     /** @return whether the device may still be physically holding items in this state. */
     public boolean mayHoldItems() {
         return this == EXTRACTED_TO_ESCROW || this == DELIVERY_IN_FLIGHT || this == DELIVERED
-                || this == ESCROW_ORPHANED;
+                || this == ESCROW_ORPHANED || this == ESCROW_RETURN_PENDING
+                || this == ESCROW_RETURN_IN_FLIGHT;
     }
 
     /** @return whether the bridge is still entitled to extract more for this request. */
@@ -117,14 +76,9 @@ public enum RequestLifecycle {
         return this == DISCOVERED || this == AE_CHECKED;
     }
 
-    /**
-     * @return whether a record loaded in this state must be settled before anything else may happen.
-     *         Only {@link #DELIVERY_IN_FLIGHT} is ambiguous on load; every other state describes a
-     *         completed fact. Round 22 additionally proves that a load in this state is an anomaly
-     *         rather than a normal crash boundary -- see the constant's own documentation.
-     */
+    /** @return whether this state represents an external insert with no booked result. */
     public boolean needsCrashResolution() {
-        return this == DELIVERY_IN_FLIGHT;
+        return this == DELIVERY_IN_FLIGHT || this == ESCROW_RETURN_IN_FLIGHT;
     }
 
     /**

@@ -1891,6 +1891,12 @@ public class BridgePhysicalGameTest extends GameTestInstance {
         }
 
         @Override
+        public long insert(appeng.api.stacks.AEItemKey key, long amount) {
+            available += amount;
+            return amount;
+        }
+
+        @Override
         public boolean extractPermittedForStatusReport() {
             return permitted;
         }

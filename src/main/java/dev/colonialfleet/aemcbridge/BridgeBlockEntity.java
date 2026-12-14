@@ -121,18 +121,7 @@ public class BridgeBlockEntity extends BlockEntity
     @Nullable
     private BridgeBinding binding;
 
-    /**
-     * The escrow and the request bookkeeping that goes with it.
-     * <p>
-     * The escrow exists because the bridge asks AE2 for {@code EXTRACT} and nothing else. A rollback
-     * into the network would need {@code INJECT}, which would mean asking for a permission the device
-     * does not need for its actual job just so it can undo its own mistakes. Holding the remainder
-     * locally keeps the permission ask honest and still makes item loss structurally impossible.
-     * <p>
-     * Round 20 adds the half that makes it crash-safe rather than merely loss-free: the escrow is
-     * keyed to a specific request and records how much has already been extracted for it, so a retry
-     * or a restart can never take the same quantity twice.
-     */
+    /** Holds items until delivery, an authorized ME return, or manual recovery. */
     private final BridgeJournal journal = new BridgeJournal();
 
     /**
@@ -152,11 +141,7 @@ public class BridgeBlockEntity extends BlockEntity
 
     public BridgeBlockEntity(BlockPos pos, BlockState state) {
         super(AeMcBridge.BRIDGE_BLOCK_ENTITY.get(), pos, state);
-        // The journal flushes itself through the block entity immediately before it hands items to a
-        // destination, so a crash during that hand-off leaves an on-disk record that says "a delivery
-        // may have landed" rather than one that says "still holding, retry me". setChanged() marks
-        // the chunk unsaved and is what vanilla itself relies on for every other block's inventory;
-        // it is the strongest durability a BlockEntity can ask for without forcing a world save.
+        // Schedules the block entity for a chunk save. An external inventory has its own save path.
         journal.setDurability(this::setChanged);
         craftJournal.setDurability(this::setChanged);
     }

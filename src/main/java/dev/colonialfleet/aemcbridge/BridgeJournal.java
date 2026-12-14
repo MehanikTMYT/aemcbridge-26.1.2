@@ -20,11 +20,8 @@ import org.jetbrains.annotations.Nullable;
  * One device's persisted record of the single request it is currently servicing.
  *
  * <h2>One at a time, on purpose</h2>
- * A device holds at most one {@link EscrowRecord}. That is not a simplification that happens to be
- * easy -- it is what makes the conservation argument checkable by inspection: there is exactly one
- * quantity in flight, it is written to disk before it is acted on, and no second request can start
- * while it is outstanding. A queue would multiply the crash boundaries by the queue depth for no
- * benefit this round needs.
+ * A device holds at most one {@link EscrowRecord}. No second request can start while that record is
+ * outstanding.
  *
  * <h2>Idempotency</h2>
  * Every mutator is expressed as "book what already happened", never "do something". A duplicate
@@ -41,12 +38,11 @@ public final class BridgeJournal {
     private EscrowRecord record;
 
     /**
-     * How this journal makes a write durable, supplied by whoever owns it.
+     * How this journal asks its owner to persist a change.
      * <p>
      * The journal deliberately does not know what it is attached to. In the world that is a
-     * {@code BlockEntity} and durability means {@code setChanged()} plus flagging the chunk; in a
-     * test it is a counter or a byte array. Keeping it as a hook is what lets the write-ahead
-     * ordering be tested for real instead of being asserted about.
+     * {@code BlockEntity}, where {@code setChanged()} marks the chunk unsaved; in a test it can
+     * capture the record at the call boundary.
      */
     @FunctionalInterface
     public interface Durability {
@@ -65,10 +61,8 @@ public final class BridgeJournal {
     }
 
     /**
-     * Flushes the current record, so that what follows is safe to crash during.
-     * <p>
-     * Called immediately after {@link #beginDelivery} and never anywhere else: this is the only point
-     * in the flow where the next operation is irreversible <em>and</em> happens outside the bridge.
+     * Signals that an in-flight marker should be saved. In-world this marks the chunk dirty; it
+     * neither flushes to disk nor commits the external insert with the bridge's journal.
      */
     public void persistNow() {
         durability.persist();
@@ -148,9 +142,8 @@ public final class BridgeJournal {
     /**
      * Write-ahead: marks {@code amount} as about to be handed to the destination.
      * <p>
-     * The caller must persist the journal after this and before touching the destination. Everything
-     * this buys is described on {@link RequestLifecycle#DELIVERY_IN_FLIGHT}: it turns the one crash
-     * window that could duplicate an item into one that is detected on load and settled once.
+     * The caller marks the journal dirty before touching the destination. If a save captures this
+     * marker, the loader knows the recorded remainder is ambiguous.
      */
     public void beginDelivery(int amount) {
         requireRecord();
@@ -191,6 +184,38 @@ public final class BridgeJournal {
             return;
         }
         record = record.orphan();
+    }
+
+    /**
+     * Detaches a confirmed remainder after the caller has verified that its request settled.
+     * Old orphans and in-flight deliveries are deliberately ineligible.
+     */
+    boolean queueEscrowReturn() {
+        if (record == null || record.key() == null || record.held() <= 0 || record.inFlight() != 0
+                || record.state() != RequestLifecycle.EXTRACTED_TO_ESCROW) {
+            return false;
+        }
+        record = record.orphan().withState(RequestLifecycle.ESCROW_RETURN_PENDING);
+        return true;
+    }
+
+    void beginEscrowReturn() {
+        requireRecord();
+        if (record.state() != RequestLifecycle.ESCROW_RETURN_PENDING) {
+            throw new IllegalStateException("no confirmed remainder to return");
+        }
+        record = record.withState(RequestLifecycle.ESCROW_RETURN_IN_FLIGHT);
+    }
+
+    void bookEscrowReturn(int accepted) {
+        requireRecord();
+        if (record.state() != RequestLifecycle.ESCROW_RETURN_IN_FLIGHT) {
+            throw new IllegalStateException("no return in flight");
+        }
+        bookRelease(accepted);
+        if (record != null) {
+            record = record.withState(RequestLifecycle.ESCROW_RETURN_PENDING);
+        }
     }
 
     /**

@@ -23,8 +23,7 @@ import appeng.api.storage.MEStorage;
  * <p>
  * Everything this class does goes through {@code IGrid.getStorageService().getInventory()}. That is
  * the same {@link MEStorage} any other device sees, already wrapped by the network's security-aware
- * decorator, so the bridge's {@code EXTRACT} check happens inside AE2, once, with no duplicate policy
- * on this side.
+ * decorator. AE2 checks {@code EXTRACT} for supply and {@code INJECT} for returns.
  * <p>
  * The action source is built with {@link IActionSource#ofMachine(appeng.api.networking.security.IActionHost)}
  * and never with {@code ofPlayer} or {@code empty}. That choice is the whole security design: AE2
@@ -60,6 +59,14 @@ public final class GridStoragePort implements StoragePort {
             return 0;
         }
         return inventory().extract(key, amount, Actionable.MODULATE, deviceSource);
+    }
+
+    @Override
+    public long insert(AEItemKey key, long amount) {
+        if (amount <= 0) {
+            return 0;
+        }
+        return inventory().insert(key, amount, Actionable.MODULATE, deviceSource);
     }
 
     @Override
